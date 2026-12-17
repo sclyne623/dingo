@@ -13,14 +13,16 @@
 #   sbatch lisa_gpu_response_validation.sh
 #   TRAIN_DIR=/path/to/run sbatch lisa_gpu_response_validation.sh --workers-gpu-path 46,24
 
-# Node type, cores, memory and malloc settings as in train_12wk_free_time.sh, so that the
-# timings can be compared with the training log.
+# GPU type, cores, memory and malloc settings as in train_12wk_free_time.sh. On gpu and
+# gpu-preempt the node may differ from the uri-gpu training nodes; both paths are timed in
+# the same job, so compare them with each other rather than with the training log.
 #SBATCH -t 3:00:00
 #SBATCH --gpus-per-node=a100:1
 #SBATCH --mem=600G
 #SBATCH -c 48
 #SBATCH --constraint=avx512
-#SBATCH -p uri-gpu
+#SBATCH -p uri-gpu,gpu,gpu-preempt
+#SBATCH --open-mode=append
 #SBATCH -o lisa_gpu_response.%j.out
 #SBATCH -e lisa_gpu_response.%j.err
 
@@ -39,7 +41,12 @@ PROJECT=/work/pi_mpuerrer_uri_edu/projects/LISA_npe
 DINGO_WT=${DINGO_WT:-/work/pi_mpuerrer_uri_edu/Sam/dingo-gpu-response}
 TRAIN_DIR=${TRAIN_DIR:-$PROJECT/12wk_free_time}
 CHECKPOINT=${CHECKPOINT:-$TRAIN_DIR/model_latest.pt}
+# A preempted job is requeued with the same job id and starts over in a new directory.
 OUTDIR=$PROJECT/gpu_response_validation/$SLURM_JOB_ID
+if [ "${SLURM_RESTART_COUNT:-0}" -gt 0 ]; then
+    OUTDIR=${OUTDIR}_restart$SLURM_RESTART_COUNT
+fi
+echo "host: $(hostname), partition: $SLURM_JOB_PARTITION, output: $OUTDIR"
 
 for f in "$DINGO_WT/dingo/gw/transforms/lisa_gpu_transforms.py" "$CHECKPOINT" \
          "$TRAIN_DIR/local_settings.yaml"; do
