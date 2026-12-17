@@ -310,6 +310,9 @@ class WaveformDataset(DingoDataset, torch.utils.data.Dataset):
             Nested dictionary containing parameters and waveform polarizations.
         """
         data = self.__getitems__([idx])
+        if getattr(self, "device_transform", None) is not None:
+            # Packed LISA modes (see set_train_transforms); only meaningful as a batch.
+            return data
         if self.returns_batched_output:
             return self._extract_batch_item(data, 0)
         return data[0]

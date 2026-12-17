@@ -620,6 +620,22 @@ class GradientClipper:
         )
 
 
+def _get_device_transform(dataloader):
+    """The dataset's device_transform (see set_train_transforms), or None."""
+    ds = dataloader.dataset
+    # random_split returns Subset objects
+    while hasattr(ds, "dataset"):
+        ds = ds.dataset
+    return getattr(ds, "device_transform", None)
+
+
+def _to_device(x, device):
+    """Move a tensor, or a (nested) dict of tensors, to device."""
+    if isinstance(x, dict):
+        return {k: _to_device(v, device) for k, v in x.items()}
+    return x.to(device, non_blocking=True)
+
+
 def train_epoch(
     pm,
     dataloader,
@@ -695,6 +711,7 @@ def train_epoch(
     )
 
     _train_stream = None  # use default stream; priority isolation hurt BBHx more than it helped
+    device_transform = _get_device_transform(dataloader)
 
     for batch_idx, (data, prefetch_event) in enumerate(data_iter):
         loss_info.update_timer()
@@ -704,7 +721,11 @@ def train_epoch(
             if batch_idx % gradient_updates_per_optimizer_step == 0:
                 pm.optimizer.zero_grad(set_to_none=True)
             # data to device
-            data = [_to_device_if_needed(d) for d in data]
+            if device_transform is not None:
+                with torch.no_grad():
+                    data = device_transform(_to_device(data, pm.device))
+            else:
+                data = [_to_device_if_needed(d) for d in data]
             # compute loss (BF16 autocast if requested; no GradScaler needed for BF16)
             if automatic_mixed_precision:
                 with autocast("cuda", dtype=torch.bfloat16):
@@ -794,6 +815,7 @@ def test_epoch(pm, dataloader, print_freq: int = 1):
         )
 
         _train_stream = None  # use default stream; priority isolation hurt BBHx more than it helped
+        device_transform = _get_device_transform(dataloader)
 
         for batch_idx, (data, prefetch_event) in enumerate(data_iter):
             loss_info.update_timer()
@@ -801,7 +823,10 @@ def test_epoch(pm, dataloader, print_freq: int = 1):
                 if prefetch_event is not None:
                     torch.cuda.current_stream().wait_event(prefetch_event)
                 # data to device
-                data = [_to_device_if_needed(d) for d in data]
+                if device_transform is not None:
+                    data = device_transform(_to_device(data, pm.device))
+                else:
+                    data = [_to_device_if_needed(d) for d in data]
                 # compute loss
                 loss = pm.loss(data[0], *data[1:])
             # update loss for history and logging

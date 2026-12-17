@@ -279,6 +279,23 @@ def split_dataset_into_train_and_test(dataset, train_fraction):
     )
 
 
+def collate_passthrough_or_default(batch):
+    """
+    Collate function for datasets with returns_batched_output. If dataset.__getitems__
+    already returned a fully-batched object (e.g., [theta_batch, waveform_batch], or a dict
+    for wfd.device_transform), keep it as-is. At module level so that it can be pickled.
+    """
+    if isinstance(batch, dict):
+        return batch
+    if (
+        isinstance(batch, list)
+        and len(batch) > 0
+        and all(isinstance(x, (torch.Tensor, np.ndarray)) for x in batch)
+    ):
+        return batch
+    return default_collate(batch)
+
+
 def build_train_and_test_loaders(
     dataset: torch.utils.data.Dataset,
     train_fraction: float,
@@ -323,18 +340,6 @@ def build_train_and_test_loaders(
     pin_memory = not output_on_cuda
 
     returns_batched_output = bool(getattr(dataset, "returns_batched_output", False))
-
-    def collate_passthrough_or_default(batch):
-        # If dataset.__getitems__ already returned a fully-batched object
-        # (e.g., [theta_batch, waveform_batch]), keep it as-is.
-        if (
-            returns_batched_output
-            and isinstance(batch, list)
-            and len(batch) > 0
-            and all(isinstance(x, (torch.Tensor, np.ndarray)) for x in batch)
-        ):
-            return batch
-        return default_collate(batch)
 
     if rank is not None and world_size is not None:
         train_sampler = DistributedSampler(

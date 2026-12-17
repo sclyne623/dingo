@@ -545,6 +545,100 @@ class ProjectOntoSpaceDetectors(object):
         return default
     
 
+    def _pop_response_parameters(self, parameters, extrinsic_parameters):
+        """
+        Collect the parameters that enter the LISA response. Sampled values are popped
+        from extrinsic_parameters; missing ones fall back to parameters.
+
+        Returns a dict with d_ref, d_new, beta, lambd, psi, inc, phi, tc_new, time_shift,
+        time_shift_L and t0 (orbital time at merger in years).
+        """
+        # Support both lisabeta-style and bilby-style naming.
+        d_ref = self._get_first(parameters, ["dist", "luminosity_distance"], None)
+        d_new = self._pop_first(
+            extrinsic_parameters,
+            ["dist", "luminosity_distance"],
+            d_ref,
+        )
+
+        beta = self._pop_first(
+            extrinsic_parameters,
+            ["beta", "dec"],
+            self._get_first(parameters, ["beta", "dec"], None),
+        )
+        lambd = self._pop_first(
+            extrinsic_parameters,
+            ["lambda", "ra"],
+            self._get_first(parameters, ["lambda", "ra"], None),
+        )
+        psi = self._pop_first(
+            extrinsic_parameters, ["psi"], self._get_first(parameters, ["psi"], None)
+        )
+        inc = self._get_first(parameters, ["inc", "theta_jn"], None)
+        if inc is None:
+            inc = self._pop_first(extrinsic_parameters, ["inc", "theta_jn"], None)
+        phi = self._get_first(parameters, ["phi", "phase"], None)
+        if phi is None:
+            phi = self._pop_first(extrinsic_parameters, ["phi", "phase"], 0.0)
+
+        tc_ref = self._get_first(parameters, ["geocent_time", "t_ref"], 0.0)
+        tc_new = self._pop_first(
+            extrinsic_parameters, ["geocent_time", "t_ref"], tc_ref
+        )
+
+        if any(v is None for v in [d_ref, d_new, beta, lambd, psi, inc]):
+            raise ValueError(
+                "Missing parameters for LISA response projection. "
+                "Expected distance, sky location, polarization, and inclination."
+            )
+
+        # Optional coalescence-time offset (see dingo.gw.lisa_time). geocent_time
+        # stays the fixed orbital reference t0_s; Deltat (SSB) or DeltatL (LISA
+        # frame) moves the signal relative to it.
+        time_shift, time_shift_L = pop_time_shift(
+            extrinsic_parameters, lambd, beta, tc_new, frozen_lisa=self.frozenLISA
+        )
+        if time_shift is not None and not _is_zero_value(parameters.get("Deltat")):
+            raise ValueError(
+                "The waveform modes were generated with a nonzero Deltat and an "
+                "extrinsic Deltat/DeltatL was also given; the shift would be applied "
+                "twice. Generate the modes with Deltat = 0."
+            )
+
+        # Convert geocent_time (seconds) to years for LISA orbital position. With a
+        # time shift, the response must see LISA where it is at merger, i.e. at
+        # t0_s + Deltat (lisabeta adds Deltat to t(f), and the response only depends
+        # on t(f) + t0_s). A frozen LISA stays at t0_s, as in lisabeta.
+        if time_shift is not None and not self.frozenLISA:
+            t0 = (tc_new + time_shift) / pyconstants.YRSID_SI
+        else:
+            t0 = tc_new / pyconstants.YRSID_SI
+
+        return dict(
+            d_ref=d_ref, d_new=d_new, beta=beta, lambd=lambd, psi=psi, inc=inc, phi=phi,
+            tc_new=tc_new, time_shift=time_shift, time_shift_L=time_shift_L, t0=t0,
+        )
+
+    @staticmethod
+    def _store_response_parameters(parameters, rp):
+        """Write the parameters used by the response back to parameters, in place."""
+        # These have all been popped off of extrinsic_parameters, so they only live in one
+        # place.
+        parameters["inc"] = rp["inc"]
+        parameters["beta"] = rp["beta"]
+        parameters["lambda"] = rp["lambd"]
+        parameters["psi"] = rp["psi"]
+        parameters["geocent_time"] = rp["tc_new"]
+        parameters["dist"] = rp["d_new"]
+        parameters["theta_jn"] = rp["inc"]
+        parameters["phase"] = rp["phi"]
+        parameters["ra"] = rp["lambd"]
+        parameters["dec"] = rp["beta"]
+        parameters["luminosity_distance"] = rp["d_new"]
+        if rp["time_shift"] is not None:
+            parameters["Deltat"] = rp["time_shift"]
+            parameters["DeltatL"] = rp["time_shift_L"]
+
     def __call__(self, input_sample):
         sample = input_sample.copy()
 
@@ -643,68 +737,13 @@ class ProjectOntoSpaceDetectors(object):
         parameters = sample["parameters"].copy()
         extrinsic_parameters = sample["extrinsic_parameters"].copy()
 
-        # Support both lisabeta-style and bilby-style naming.
-        d_ref = self._get_first(parameters, ["dist", "luminosity_distance"], None)
-        d_new = self._pop_first(
-            extrinsic_parameters,
-            ["dist", "luminosity_distance"],
-            d_ref,
-        )
+        # Shared with the GPU path (PackLISAModes), so both see identical parameters.
+        rp = self._pop_response_parameters(parameters, extrinsic_parameters)
+        d_ref, d_new = rp["d_ref"], rp["d_new"]
+        beta, lambd, psi = rp["beta"], rp["lambd"], rp["psi"]
+        inc, phi = rp["inc"], rp["phi"]
+        t0, time_shift = rp["t0"], rp["time_shift"]
 
-        beta = self._pop_first(
-            extrinsic_parameters,
-            ["beta", "dec"],
-            self._get_first(parameters, ["beta", "dec"], None),
-        )
-        lambd = self._pop_first(
-            extrinsic_parameters,
-            ["lambda", "ra"],
-            self._get_first(parameters, ["lambda", "ra"], None),
-        )
-        psi = self._pop_first(
-            extrinsic_parameters, ["psi"], self._get_first(parameters, ["psi"], None)
-        )
-        inc = self._get_first(parameters, ["inc", "theta_jn"], None)
-        if inc is None:
-            inc = self._pop_first(extrinsic_parameters, ["inc", "theta_jn"], None)
-        phi = self._get_first(parameters, ["phi", "phase"], None)
-        if phi is None:
-            phi = self._pop_first(extrinsic_parameters, ["phi", "phase"], 0.0)
-
-        tc_ref = self._get_first(parameters, ["geocent_time", "t_ref"], 0.0)
-        tc_new = self._pop_first(
-            extrinsic_parameters, ["geocent_time", "t_ref"], tc_ref
-        )
-
-        if any(v is None for v in [d_ref, d_new, beta, lambd, psi, inc]):
-            raise ValueError(
-                "Missing parameters for LISA response projection. "
-                "Expected distance, sky location, polarization, and inclination."
-            )
-
-        # Optional coalescence-time offset (see dingo.gw.lisa_time). geocent_time
-        # stays the fixed orbital reference t0_s; Deltat (SSB) or DeltatL (LISA
-        # frame) moves the signal relative to it.
-        time_shift, time_shift_L = pop_time_shift(
-            extrinsic_parameters, lambd, beta, tc_new, frozen_lisa=self.frozenLISA
-        )
-        if time_shift is not None and not _is_zero_value(parameters.get("Deltat")):
-            raise ValueError(
-                "The waveform modes were generated with a nonzero Deltat and an "
-                "extrinsic Deltat/DeltatL was also given; the shift would be applied "
-                "twice. Generate the modes with Deltat = 0."
-            )
-
-        # Convert geocent_time (seconds) to years for LISA orbital position. With a
-        # time shift, the response must see LISA where it is at merger, i.e. at
-        # t0_s + Deltat (lisabeta adds Deltat to t(f), and the response only depends
-        # on t(f) + t0_s). A frozen LISA stays at t0_s, as in lisabeta.
-        if time_shift is not None and not self.frozenLISA:
-            t0 = (tc_new + time_shift) / pyconstants.YRSID_SI
-        else:
-            t0 = tc_new / pyconstants.YRSID_SI
-        
-        
         # (1) rescale polarizations and set distance parameter to sampled value
         if np.isscalar(d_ref) or np.isscalar(d_new):
             d_ratio = d_ref / d_new
@@ -849,23 +888,8 @@ class ProjectOntoSpaceDetectors(object):
 
         
 
-        # Add extrinsic parameters corresponding to the transformations
-        # applied in the loop above to parameters. These have all been popped off of
-        # extrinsic_parameters, so they only live one place.
-        parameters["inc"] = inc
-        parameters["beta"] = beta
-        parameters["lambda"] = lambd
-        parameters["psi"] = psi
-        parameters["geocent_time"] = tc_new
-        parameters["dist"] = d_new
-        parameters["theta_jn"] = inc
-        parameters["phase"] = phi
-        parameters["ra"] = lambd
-        parameters["dec"] = beta
-        parameters["luminosity_distance"] = d_new
-        if time_shift is not None:
-            parameters["Deltat"] = time_shift
-            parameters["DeltatL"] = time_shift_L
+        rp.update(inc=inc, phi=phi, lambd=lambd, beta=beta)
+        self._store_response_parameters(parameters, rp)
 
         sample["waveform"] = strains
         sample["parameters"] = parameters

@@ -22,6 +22,7 @@ from dingo.gw.training.train_builders import (
     build_dataset,
     set_train_transforms,
     build_svd_for_embedding_network,
+    configure_lisa_gpu_response,
 )
 from dingo.gw.SVD import SVDBasis
 from dingo.core.utils.trainutils import RuntimeLimits
@@ -515,6 +516,10 @@ def prepare_training_new(
 
     # This modifies the model settings in-place.
     autocomplete_model_kwargs(train_settings["model"], wfd[0])
+
+    # Takes effect when initialize_stage() sets the transforms.
+    configure_lisa_gpu_response(wfd, local_settings, train_settings["data"])
+
     full_settings = {
         "dataset_settings": wfd.settings,
         "train_settings": train_settings,
@@ -621,6 +626,7 @@ def prepare_training_resume(
             wfd.waveform_generator.timing_profile_print_every = int(
                 local_settings["timing_profile_print_every"]
             )
+    configure_lisa_gpu_response(wfd, local_settings, data_settings)
 
     if local_settings.get("wandb", False):
         try:

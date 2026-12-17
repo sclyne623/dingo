@@ -25,6 +25,9 @@ from dingo.gw.transforms import (
     GetDetectorTimes,
     StrainTokenization,
     MultibandStrainTokenization,
+    PackLISAModes,
+    ProjectLISAModes,
+    SelectAsTensors,
 )
 from dingo.gw.noise.asd_dataset import ASDDataset
 from dingo.gw.prior import default_inference_parameters
@@ -84,6 +87,11 @@ def set_train_transforms(
     network. It also implements optional GNPE transformations.
 
     Note that the WaveformDataset is modified in-place, so this function returns nothing.
+
+    If wfd.lisa_gpu_response is set (see configure_lisa_gpu_response), the LISA response
+    and everything after it go into wfd.device_transform, which the training loop applies
+    on the GPU. wfd.transform then only generates and packs the modes. This is ignored if
+    omit_transforms is given (e.g., for the SVD), which keeps the CPU path.
 
     Parameters
     ----------
@@ -218,6 +226,23 @@ def set_train_transforms(
     use_backend_native_fused_for_this_transform = (
         bbhx_backend_native_fused and omit_transforms is None
     )
+    lisa_gpu_response = (
+        getattr(wfd, "lisa_gpu_response", None) if omit_transforms is None else None
+    )
+    wfd.device_transform = None
+    if lisa_gpu_response:
+        _set_lisa_gpu_transforms(
+            wfd,
+            transforms,
+            domain,
+            ref_time,
+            data_settings,
+            standardization_dict,
+            asd_dataset,
+            lisa_gpu_response,
+        )
+        return
+
     if data_settings["detector_type"] == "LISA":
         if bbhx_direct_response:
             if not hasattr(wfd, "waveform_generator"):
@@ -321,6 +346,86 @@ def set_train_transforms(
     # When transforms already produce full batched tensors, keep them batched and
     # bypass split/re-collate in WaveformDataset/DataLoader.
     wfd.returns_batched_output = bool(use_gpu_fastpath_for_this_transform)
+
+
+def configure_lisa_gpu_response(wfd, local_settings: dict, data_settings: dict):
+    """
+    Read local_settings["lisa_gpu_response"] and store it on wfd for set_train_transforms.
+
+    False or absent: the LISA response is computed in the DataLoader workers. True, or a
+    dict with the key chunk_size: it is computed on the training device. This is a local
+    setting since it does not change the training data, so it can be switched when resuming.
+    """
+    setting = local_settings.get("lisa_gpu_response", False)
+    if not setting:
+        wfd.lisa_gpu_response = None
+        return
+    kwargs = dict(setting) if isinstance(setting, dict) else {}
+    unknown = set(kwargs) - {"chunk_size"}
+    if unknown:
+        raise ValueError(f"Unknown lisa_gpu_response settings: {sorted(unknown)}.")
+    waveform_generator_settings = wfd.settings.get("waveform_generator", {})
+    if data_settings["detector_type"] != "LISA" or waveform_generator_settings.get(
+        "BBHx", False
+    ):
+        raise ValueError("lisa_gpu_response requires LISA data with lisabeta waveforms.")
+    if "tokenization" in data_settings:
+        raise NotImplementedError("lisa_gpu_response does not support tokenization.")
+    if local_settings.get("two_gpu_split", False):
+        raise NotImplementedError("lisa_gpu_response does not support two_gpu_split.")
+    wfd.lisa_gpu_response = {"chunk_size": 256, **kwargs}
+    print(f"LISA response on the training device: {wfd.lisa_gpu_response}")
+
+
+def _set_lisa_gpu_transforms(
+    wfd,
+    transforms,
+    domain,
+    ref_time,
+    data_settings,
+    standardization_dict,
+    asd_dataset,
+    lisa_gpu_response,
+):
+    """Split the LISA training transforms into a worker part and a device part."""
+    projector = ProjectOntoSpaceDetectors(
+        "TDIAET", domain, ref_time, data_settings["detectors"], data_settings["lisa_settings"]
+    )
+    selected_keys = ["inference_parameters", "waveform"]
+    if data_settings["context_parameters"]:
+        selected_keys.append("context_parameters")
+
+    wfd.transform = torchvision.transforms.Compose(
+        transforms
+        + [
+            PackLISAModes(projector),
+            SelectStandardizeRepackageParameters(
+                {
+                    k: data_settings[k]
+                    for k in ["inference_parameters", "context_parameters"]
+                },
+                standardization_dict,
+            ),
+            SelectAsTensors(
+                ["lisa_modes"] + [k for k in selected_keys if k != "waveform"]
+            ),
+        ]
+    )
+    device_transforms = [
+        ProjectLISAModes(projector, chunk_size=lisa_gpu_response["chunk_size"]),
+        SampleNoiseASD(asd_dataset, gpu_cache=True),
+        WhitenAndScaleStrain(domain.noise_std),
+    ]
+    if not data_settings.get("zero_noise", False):
+        device_transforms.append(AddWhiteNoiseComplex())
+    device_transforms += [
+        RepackageStrainsAndASDS(data_settings["detectors"], first_index=domain.min_idx),
+        UnpackDict(selected_keys=selected_keys),
+    ]
+    wfd.device_transform = torchvision.transforms.Compose(device_transforms)
+    wfd.output_on_cuda = False
+    # The worker already returns a whole batch; do not split and re-collate it.
+    wfd.returns_batched_output = True
 
 
 def build_svd_for_embedding_network(

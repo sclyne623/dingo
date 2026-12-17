@@ -7,3 +7,4 @@ from .inference_transforms import *
 from .utils import *
 from .waveform_transforms import *
 from .tokenization_transforms import *
+from .lisa_gpu_transforms import *
