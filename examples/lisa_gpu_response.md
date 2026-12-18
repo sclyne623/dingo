@@ -10,18 +10,34 @@ be switched on or off when resuming a run (edit `<train_dir>/local_settings.yaml
 
 ```yaml
 local:
-  lisa_gpu_response: True        # or {chunk_size: 256, compile: False}
+  lisa_gpu_response: True        # = {chunk_size: 1024, compile: True}
 ```
 
 * `chunk_size`: samples projected at once. Larger chunks mean fewer kernel launches, which
   set most of the time; lower it if the GPU runs out of memory.
-* `compile`: fuse the spline evaluation and mode sum with `torch.compile` (Triton). The
-  first batch then takes longer while it compiles.
+* `compile`: fuse the spline set-up, the spline evaluation and the mode sum with
+  `torch.compile` (Triton). The first batches take ~30 s longer while it compiles. Set it
+  to False if Triton is not available on the node.
 * `data.lisa_settings` applies unchanged, including `response_thinning`, `frozenLISA` and
   `DeltatL` / `Deltat` priors. Only `responseapprox: full` is supported.
 * Not supported (raises): BBHx waveforms, tokenization, `two_gpu_split`.
 * Building an SVD always uses the CPU path.
 * In the training log, the response now counts as "Time Network", not "Time Dataloader".
+
+## Speed
+
+12 weeks, 5 modes, batch 2048, A100-80GB, 24 workers (jobs 3347108, 3351591, 3370373):
+
+| response | projection s/batch | training s/batch | min/epoch | RAM (PSS) |
+|---|---|---|---|---|
+| CPU workers | - | 1.665 | 103 | 538 GB |
+| GPU, first version (chunk 256) | 0.76 | 1.59 | 98.5 | |
+| GPU, chunk 2048, eager | 0.56 | 1.41 | 87 | 254 GB |
+| GPU, chunk 2048, compile | 0.158 | 1.015 | 63 | 237 GB |
+
+With compile, the data wait is ~1 ms: the step is set by the network (0.75 s) and the
+projection; the workers alone would deliver a batch every 0.67 s. The default chunk 1024
+projects in 0.163 s with 5.9 GB extra GPU memory (2048: 10.5 GB).
 
 ## Validation
 

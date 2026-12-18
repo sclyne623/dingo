@@ -551,7 +551,9 @@ class ProjectLISAModes(object):
     compile : bool
         Fuse the spline set-up (spline_tables), the spline evaluation and the mode sum with
         torch.compile (needs a working Triton on CUDA, or a C++ compiler on the CPU).
-        Compiles on the first batches.
+        Compiles on the first batches. Off here, on by default in training
+        (configure_lisa_gpu_response). On an A100 (12 weeks, 5 modes, batch 2048) it takes
+        the projection from 0.56 to 0.16 s per batch and lowers the memory per sample.
     """
 
     def __init__(self, projector, chunk_size=256, dtype=torch.complex64, compile=False):

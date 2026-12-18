@@ -353,8 +353,8 @@ def configure_lisa_gpu_response(wfd, local_settings: dict, data_settings: dict):
     Read local_settings["lisa_gpu_response"] and store it on wfd for set_train_transforms.
 
     False or absent: the LISA response is computed in the DataLoader workers. True, or a
-    dict with the keys chunk_size and compile (see ProjectLISAModes): it is computed on the
-    training device. This is a local
+    dict with the keys chunk_size and compile (see ProjectLISAModes; True means chunk_size
+    1024 with compile): it is computed on the training device. This is a local
     setting since it does not change the training data, so it can be switched when resuming.
     """
     setting = local_settings.get("lisa_gpu_response", False)
@@ -374,7 +374,7 @@ def configure_lisa_gpu_response(wfd, local_settings: dict, data_settings: dict):
         raise NotImplementedError("lisa_gpu_response does not support tokenization.")
     if local_settings.get("two_gpu_split", False):
         raise NotImplementedError("lisa_gpu_response does not support two_gpu_split.")
-    wfd.lisa_gpu_response = {"chunk_size": 256, "compile": False, **kwargs}
+    wfd.lisa_gpu_response = {"chunk_size": 1024, "compile": True, **kwargs}
     print(f"LISA response on the training device: {wfd.lisa_gpu_response}")
 
 
@@ -416,7 +416,7 @@ def _set_lisa_gpu_transforms(
         ProjectLISAModes(
             projector,
             chunk_size=lisa_gpu_response["chunk_size"],
-            compile=lisa_gpu_response.get("compile", False),
+            compile=lisa_gpu_response.get("compile", True),
         ),
         SampleNoiseASD(asd_dataset, gpu_cache=True),
         WhitenAndScaleStrain(domain.noise_std),

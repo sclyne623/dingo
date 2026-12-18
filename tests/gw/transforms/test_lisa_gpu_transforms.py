@@ -405,6 +405,9 @@ def configured_wfd(asd_path, gpu, settings, n_samples=3 * BATCH_SIZE):
     )
 
     wfd = build_wfd(n_samples)
+    if gpu:
+        # torch.compile is on by default; on the CPU it needs a working C++ compiler.
+        gpu = {"compile": False, **(gpu if isinstance(gpu, dict) else {})}
     configure_lisa_gpu_response(wfd, {"lisa_gpu_response": gpu}, settings)
     set_train_transforms(wfd, settings, asd_path, print_output=False)
     return wfd
@@ -414,7 +417,8 @@ def configured_wfd(asd_path, gpu, settings, n_samples=3 * BATCH_SIZE):
 def test_network_input_matches_cpu_path(asd_path, device):
     settings = data_settings(zero_noise=True)
     reference = run_epochs(configured_wfd(asd_path, False, settings), device)
-    ours = run_epochs(configured_wfd(asd_path, {"chunk_size": 3}, settings), device)
+    gpu = {"chunk_size": 3, "compile": device == "cuda"}
+    ours = run_epochs(configured_wfd(asd_path, gpu, settings), device)
     assert [len(b[0]) for b in ours] == [4, 4, 1, 3]  # 9 training, 3 test samples
     assert len(reference) == len(ours)
     for batch, ref in zip(ours, reference):
@@ -453,6 +457,18 @@ def test_svd_path_is_unaffected(asd_path):
     assert wfd.device_transform is None and not wfd.returns_batched_output
     names = [type(t).__name__ for t in wfd.transform.transforms]
     assert "ProjectOntoSpaceDetectors" in names and "PackLISAModes" not in names
+
+
+def test_default_settings():
+    from dingo.gw.training.train_builders import configure_lisa_gpu_response
+
+    wfd = SimpleNamespace(settings={"waveform_generator": {}})
+    configure_lisa_gpu_response(wfd, {"lisa_gpu_response": True}, data_settings())
+    assert wfd.lisa_gpu_response == {"chunk_size": 1024, "compile": True}
+    configure_lisa_gpu_response(
+        wfd, {"lisa_gpu_response": {"compile": False}}, data_settings()
+    )
+    assert wfd.lisa_gpu_response == {"chunk_size": 1024, "compile": False}
 
 
 @pytest.mark.parametrize(
