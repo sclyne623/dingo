@@ -76,9 +76,11 @@ def make_modes(rng, batch_size, n_range=(3000, 7900)):
             mode["freq"].append(f)
             mode["phase"].append(-m / 2 * inspiral + rng.uniform(-3, 3))
             mode["tf"].append(m / 2 * 5 / 3 * inspiral / f / (2 * np.pi) * -1)
-            mode["amp"].append(
-                1e-20 * f ** (-7 / 6) / (1 + (v / 0.4) ** 4) * rng.uniform(0.1, 1)
-            )
+            amp = 1e-20 * f ** (-7 / 6) / (1 + (v / 0.4) ** 4) * rng.uniform(0.1, 1)
+            if lm == (3, 2):
+                # As in lisabeta's IMRPhenomXHM: complex, from mode mixing.
+                amp = amp * np.exp(1j * (0.5 + 2 * np.arctan(v / 0.2)))
+            mode["amp"].append(amp)
         waveform[lm] = mode
     return waveform
 
@@ -239,6 +241,21 @@ def test_chunk_size_and_string_mode_keys_do_not_matter():
     for k in a:
         assert a[k].dtype == np.complex64
         assert np.max(abs(a[k] - b[k])) < 1e-6 * np.max(abs(a[k]))
+
+
+def test_complex_mode_amplitude_is_kept():
+    """lisabeta's XHM (3,2) amplitude is complex; dropping its imaginary part must show."""
+    sample = make_sample(np.random.default_rng(7), 3, n_range=(500, 900))
+    projector = ProjectOntoSpaceDetectors(
+        "TDIAET", make_domain(1000), 0.0, ["chan1"], lisa_settings()
+    )
+    packed = PackLISAModes(projector)(sample)["lisa_modes"]
+    i = [tuple(lm) for lm in packed["lm"]].index((3, 2))
+    assert np.iscomplexobj(packed["resp_amp"])
+    assert np.max(abs(packed["resp_amp"][i].imag)) > 0.1 * np.max(abs(packed["resp_amp"][i]))
+    with pytest.raises(ValueError):
+        sample["waveform"][(2, 2)]["tf"][0] = sample["waveform"][(2, 2)]["tf"][0] + 0j
+        PackLISAModes(projector)(sample)
 
 
 def test_packing_does_not_modify_the_input():

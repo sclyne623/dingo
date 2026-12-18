@@ -317,15 +317,22 @@ def spline_interpolate(x, y, n, x_new):
 # ----------------------------------------------------------------------------------------
 
 
-def _pad_stack(rows, multiple=64):
+def _pad_stack(rows, multiple=64, dtype=np.float64):
     """Stack 1D arrays of different lengths, repeating the last value of each row."""
     n = max(len(r) for r in rows)
     n = -(-n // multiple) * multiple
-    out = np.empty((len(rows), n), dtype=np.float64)
+    out = np.empty((len(rows), n), dtype=dtype)
     for i, r in enumerate(rows):
         out[i, : len(r)] = r
         out[i, len(r) :] = r[-1]
     return out
+
+
+def _real_array(x, name):
+    x = np.asarray(x)
+    if np.iscomplexobj(x):
+        raise ValueError(f"Expected a real {name!r} array from lisabeta, got {x.dtype}.")
+    return x.astype(np.float64, copy=False).ravel()
 
 
 class PackLISAModes(object):
@@ -337,7 +344,8 @@ class PackLISAModes(object):
         lm                                int64   [M, 2]
         freq, phase                       float64 [M, B, N]   each mode's full grid
         n                                 int64   [M, B]      points used in freq, phase
-        resp_freq, resp_tf, resp_amp      float64 [M, B, K]   thinned grid
+        resp_freq, resp_tf                float64 [M, B, K]   thinned grid
+        resp_amp                          complex128 [M, B, K]
         resp_n                            int64   [M, B]
         t0_s, inc, phi, lambda, beta, psi float64 [B]
         time_shift                        float64 [B]         only with Deltat / DeltatL
@@ -388,10 +396,11 @@ class PackLISAModes(object):
         for lm in modes:
             mode = waveform[lm]
             for i in range(batch_size):
-                freq, phase, tf, amp = (
-                    np.asarray(mode[key][i], dtype=np.float64).ravel()
-                    for key in ("freq", "phase", "tf", "amp")
+                freq, phase, tf = (
+                    _real_array(mode[key][i], key) for key in ("freq", "phase", "tf")
                 )
+                # lisabeta's XHM (3,2) mode has a complex amplitude.
+                amp = np.asarray(mode["amp"][i], dtype=np.complex128).ravel()
                 sel = response_thinning_indices(
                     len(freq), self.projector.response_thinning
                 )
@@ -404,7 +413,8 @@ class PackLISAModes(object):
                 resp_n.append(len(sel))
         shape = (len(modes), batch_size)
         for key in keys:
-            packed[key] = _pad_stack(rows[key]).reshape(*shape, -1)
+            dtype = np.complex128 if key == "resp_amp" else np.float64
+            packed[key] = _pad_stack(rows[key], dtype=dtype).reshape(*shape, -1)
         packed["n"] = np.array(n, dtype=np.int64).reshape(shape)
         packed["resp_n"] = np.array(resp_n, dtype=np.int64).reshape(shape)
         packed["lm"] = np.array(
@@ -510,7 +520,8 @@ class ProjectLISAModes(object):
             # Smooth response quantities on the thinned grid ...
             y = [delay]
             for channel in self.channels:
-                y += [resp_amp * transfers[channel].real, resp_amp * transfers[channel].imag]
+                camp = resp_amp * transfers[channel]
+                y += [camp.real, camp.imag]
             smooth, inside = spline_interpolate(
                 resp_f, torch.stack(y, 1), packed["resp_n"][i, chunk], f
             )
