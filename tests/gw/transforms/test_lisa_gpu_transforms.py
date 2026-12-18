@@ -243,6 +243,21 @@ def test_chunk_size_and_string_mode_keys_do_not_matter():
         assert np.max(abs(a[k] - b[k])) < 1e-6 * np.max(abs(a[k]))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="compile is meant for CUDA")
+def test_compiled_projection_matches_eager():
+    sample = make_sample(np.random.default_rng(8), 7, n_range=(500, 900))
+    projector = ProjectOntoSpaceDetectors(
+        "TDIAET", make_domain(1000), 0.0, ["chan1", "chan2"], lisa_settings()
+    )
+    # Chunks of 4 and 3: the compiled function must handle a second shape.
+    kwargs = dict(device="cuda", chunk_size=4, dtype=torch.complex128)
+    eager, _ = project_with_torch(projector, copy.deepcopy(sample), **kwargs)
+    compiled, _ = project_with_torch(projector, sample, compile=True, **kwargs)
+    for k in eager:
+        assert np.max(abs(compiled[k] - eager[k])) < 1e-12 * np.max(abs(eager[k]))
+        np.testing.assert_array_equal(compiled[k] == 0, eager[k] == 0)
+
+
 def test_complex_mode_amplitude_is_kept():
     """lisabeta's XHM (3,2) amplitude is complex; dropping its imaginary part must show."""
     sample = make_sample(np.random.default_rng(7), 3, n_range=(500, 900))

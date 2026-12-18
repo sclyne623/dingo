@@ -103,7 +103,34 @@ def lisa_tdi_response(
     phaseRdelay : tensor [B, K]
     transfers : dict channel -> complex tensor [B, K]
     """
-    inc, phi, lambd, beta, psi = (x[:, None] for x in (inc, phi, lambd, beta, psi))
+    y_plus, y_cross = plus_cross_factors(l, m, inc, phi)
+    return tdi_transfer_functions(
+        f, t, y_plus, y_cross, lambd, beta, psi, arm_length, rescaled, channels
+    )
+
+
+def plus_cross_factors(l, m, inc, phi):
+    """
+    Factors of h+ and hx in mode (l, m), as in lisabeta: [B] complex each.
+
+    h+ = y_plus h_lm and hx = y_cross h_lm for a mode with only positive frequencies.
+    """
+    ylm = spin_weighted_ylm(l, m, inc, phi)
+    ylmm = (-1) ** l * spin_weighted_ylm(l, -m, inc, phi).conj()
+    return 0.5 * (ylm + ylmm), 0.5j * (ylm - ylmm)
+
+
+def tdi_transfer_functions(
+    f, t, y_plus, y_cross, lambd, beta, psi, arm_length=2.5e9, rescaled=True,
+    channels=CHANNELS,
+):
+    """
+    lisa_tdi_response with the mode's plus_cross_factors given, so that rows of f and t
+    can belong to different modes. y_plus, y_cross: [B] complex; the rest as there.
+    """
+    y_plus, y_cross, lambd, beta, psi = (
+        x[:, None] for x in (y_plus, y_cross, lambd, beta, psi)
+    )
 
     # Source frame: h = H+ (u u - v v) + Hx (u v + v u), propagating along k.
     cl, sl, cb, sb = torch.cos(lambd), torch.sin(lambd), torch.cos(beta), torch.sin(beta)
@@ -114,11 +141,6 @@ def lisa_tdi_response(
 
     def dot(a, b):
         return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-    ylm = spin_weighted_ylm(l, m, inc, phi)
-    ylmm = (-1) ** l * spin_weighted_ylm(l, -m, inc, phi).conj()
-    y_plus = 0.5 * (ylm + ylmm)
-    y_cross = 0.5j * (ylm - ylmm)
 
     # Spacecraft positions relative to the constellation centre, in units of the arm length.
     alpha = EARTH_ORBIT_OMEGA_SI * t
@@ -275,6 +297,65 @@ def notaknot_second_coefficients(x, y, n):
     return out
 
 
+def spline_tables(x, y, n):
+    """
+    Polynomial coefficients of lisabeta's not-a-knot cubic splines, segment by segment.
+
+    Parameters
+    ----------
+    x, y, n : see notaknot_second_coefficients
+
+    Returns
+    -------
+    tensor [B, 4, R, N]
+        On [x_i, x_i+1], y = sum_j table[:, j, :, i] (x - x_i)^j. Columns i >= n - 1 are
+        never used by spline_evaluate.
+    """
+    a = notaknot_second_coefficients(x, y, n)
+    B, R, N = y.shape
+    i = torch.arange(N - 1, device=x.device)[None]
+    h = torch.where(i < n[:, None] - 1, x[:, 1:] - x[:, :-1], 1.0)[:, None]
+    a0, a1 = a[..., :-1], a[..., 1:]
+    table = y.new_zeros((B, 4, R, N))
+    table[:, 0] = y
+    table[:, 1, :, :-1] = (y[..., 1:] - y[..., :-1]) / h - h / 3 * (a1 + 2 * a0)
+    table[:, 2] = a
+    table[:, 3, :, :-1] = (a1 - a0) / (3 * h)
+    return table
+
+
+def spline_segments(x, n, x_new):
+    """
+    Where to evaluate splines on knots x [B, N] (n [B] used) at x_new [F], increasing.
+
+    Returns
+    -------
+    seg : int64 tensor [B, F]
+        Segment i with x_i < x_new <= x_i+1, as in lisabeta's EvalCubicSplineOnVector,
+        clamped to the first and last segment.
+    dx : tensor [B, F]
+        x_new - x_seg.
+    inside : bool tensor [B, F]
+        x_0 <= x_new <= x_n-1. Outside, spline values are extrapolations; mask them.
+    """
+    B, N = x.shape
+    i = torch.arange(N, device=x.device)[None]
+    knots = torch.where(i < n[:, None], x, torch.inf)
+    seg = torch.searchsorted(knots, x_new[None].expand(B, -1).contiguous()) - 1
+    seg = torch.minimum(seg.clamp(min=0), (n - 2)[:, None])
+    x_end = torch.gather(x, 1, (n - 1)[:, None])
+    inside = (x_new >= x[:, :1]) & (x_new <= x_end)
+    return seg, x_new - torch.gather(x, 1, seg), inside
+
+
+def spline_evaluate(table, seg, dx):
+    """Values [B, R, F] of the splines in table [B, 4, R, N] (see spline_tables)."""
+    B, _, R, _ = table.shape
+    c = torch.gather(table, 3, seg[:, None, None].expand(B, 4, R, -1))
+    dx = dx[:, None]
+    return c[:, 0] + dx * (c[:, 1] + dx * (c[:, 2] + dx * c[:, 3]))
+
+
 def spline_interpolate(x, y, n, x_new):
     """
     Interpolate with lisabeta's not-a-knot cubic splines.
@@ -290,26 +371,8 @@ def spline_interpolate(x, y, n, x_new):
         Outside the knots of a row the values are meaningless; use the mask.
     inside : bool tensor [B, F]
     """
-    B, R, N = y.shape
-    p2 = notaknot_second_coefficients(x, y, n)
-    i = torch.arange(N, device=x.device)[None]
-    knots = torch.where(i < n[:, None], x, torch.inf)
-    x_new = x_new[None].expand(B, -1)
-    # Segment i with knots[i] < x_new <= knots[i + 1], as in EvalCubicSplineOnVector.
-    seg = torch.searchsorted(knots, x_new.contiguous()) - 1
-    seg = torch.minimum(seg.clamp(min=0), (n - 2)[:, None])
-    x_end = torch.gather(x, 1, (n - 1)[:, None])
-    inside = (x_new >= x[:, :1]) & (x_new <= x_end)
-
-    x0 = torch.gather(x, 1, seg)
-    h = (torch.gather(x, 1, seg + 1) - x0)[:, None]
-    dx = (x_new - x0)[:, None]
-    seg = seg[:, None].expand(-1, R, -1)
-    y0, y1 = torch.gather(y, 2, seg), torch.gather(y, 2, seg + 1)
-    a0, a1 = torch.gather(p2, 2, seg), torch.gather(p2, 2, seg + 1)
-    b = (y1 - y0) / h - h / 3 * (a1 + 2 * a0)
-    values = y0 + dx * (b + dx * (a0 + dx * (a1 - a0) / (3 * h)))
-    return values, inside
+    seg, dx, inside = spline_segments(x, n, x_new)
+    return spline_evaluate(spline_tables(x, y, n), seg, dx), inside
 
 
 # ----------------------------------------------------------------------------------------
@@ -447,6 +510,26 @@ def check_gpu_response_supported(projector: ProjectOntoSpaceDetectors):
         )
 
 
+def _add_mode(total_re, total_im, resp_table, resp_seg, resp_dx, phase_table, phase_seg,
+              phase_dx, weight):
+    """
+    Add one mode to the strain: total_re/im [C, B, F] += A_c exp(i (phase + delay)).
+
+    resp_table holds the splines of phaseRdelay and of Re, Im of amp * transfer for each
+    channel, on the thinned grid; phase_table the mode phase on its full grid. weight [B, F]
+    (bool) masks frequencies outside the mode's grid or below f_min. Written so that
+    torch.compile can fuse it into a few kernels.
+    """
+    resp = spline_evaluate(resp_table, resp_seg, resp_dx)
+    arg = spline_evaluate(phase_table, phase_seg, phase_dx)[:, 0] + resp[:, 0]
+    c = torch.where(weight, torch.cos(arg), 0.0)
+    s = torch.where(weight, torch.sin(arg), 0.0)
+    for j in range(total_re.shape[0]):
+        re, im = resp[:, 1 + 2 * j], resp[:, 2 + 2 * j]
+        total_re[j] += re * c - im * s
+        total_im[j] += re * s + im * c
+
+
 class ProjectLISAModes(object):
     """
     LISA response and projection of packed lisabeta modes, in torch.
@@ -454,18 +537,26 @@ class ProjectLISAModes(object):
     Takes sample["lisa_modes"] from PackLISAModes, as tensors on the target device, and
     returns sample["waveform"] = {channel: complex tensor [B, F]}.
 
+    All modes of a chunk go through the response and spline set-up together, so that the
+    number of kernel launches per batch stays small: on a GPU, launches and not arithmetic
+    set the time of a per-mode, per-quantity implementation.
+
     Parameters
     ----------
     projector : ProjectOntoSpaceDetectors
         Supplies domain, channels and LISA settings.
     chunk_size : int
-        Samples processed at once. Bounds the memory for intermediate results.
+        Samples processed at once. Bounds the memory for intermediate results: about
+        6 MB per sample at 6 modes and 19k frequencies, without compile.
     dtype : torch.dtype
         Precision of the output strain. Everything before is float64. complex64 is enough
         for training, where the network input is float32.
+    compile : bool
+        Fuse the spline evaluation and mode sum with torch.compile (needs a working
+        Triton on CUDA, or a C++ compiler on the CPU). Compiles on the first batch.
     """
 
-    def __init__(self, projector, chunk_size=256, dtype=torch.complex64):
+    def __init__(self, projector, chunk_size=256, dtype=torch.complex64, compile=False):
         check_gpu_response_supported(projector)
         self.arm_length = LISA_ARM_LENGTH[projector.LISAconst]
         self.rescaled = bool(projector.TDIrescaled)
@@ -475,66 +566,100 @@ class ProjectLISAModes(object):
         if self.chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {chunk_size}.")
         self.dtype = dtype
+        self.compile = bool(compile)
         self.f_min = float(projector.domain.f_min)
         self.frequencies = np.asarray(projector.domain.sample_frequencies, dtype=np.float64)
         self._frequency_cache = {}
+        self._add_mode = None
+
+    def __getstate__(self):
+        # A compiled function cannot be pickled (DataLoader workers on spawn).
+        state = self.__dict__.copy()
+        state["_add_mode"] = None
+        state["_frequency_cache"] = {}
+        return state
 
     def _domain_frequencies(self, device):
         if device not in self._frequency_cache:
-            self._frequency_cache[device] = torch.as_tensor(self.frequencies, device=device)
+            f = torch.as_tensor(self.frequencies, device=device)
+            self._frequency_cache[device] = (f, f >= self.f_min)
         return self._frequency_cache[device]
 
     @torch.no_grad()
     def __call__(self, input_sample):
+        if self._add_mode is None:
+            self._add_mode = (
+                torch.compile(_add_mode, dynamic=True) if self.compile else _add_mode
+            )
         sample = input_sample.copy()
         packed = sample.pop("lisa_modes")
         batch_size = len(packed["t0_s"])
-        f = self._domain_frequencies(packed["t0_s"].device)
+        f, f_ok = self._domain_frequencies(packed["t0_s"].device)
         strain = torch.empty(
             (len(self.channels), batch_size, len(f)), dtype=self.dtype, device=f.device
         )
-        lm = packed["lm"].tolist()
+        lm = [tuple(x) for x in packed["lm"].tolist()]
         for start in range(0, batch_size, self.chunk_size):
             chunk = slice(start, min(start + self.chunk_size, batch_size))
-            strain[:, chunk] = self._project(packed, lm, chunk, f)
+            strain[:, chunk] = self._project(packed, lm, chunk, f, f_ok)
         sample["waveform"] = dict(zip(self.channels, strain))
         # SampleNoiseASD reads the batch size from sample["parameters"].
         sample.setdefault("parameters", {"t0_s": packed["t0_s"]})
         return sample
 
-    def _project(self, packed, lm, chunk, f):
-        angles = [packed[k][chunk] for k in ("inc", "phi", "lambda", "beta", "psi")]
-        t0_s = packed["t0_s"][chunk, None]
-        total = torch.zeros(
-            (len(self.channels), len(t0_s), len(f)), dtype=torch.complex128, device=f.device
+    def _project(self, packed, lm, chunk, f, f_ok):
+        M = len(lm)
+        inc, phi, lambd, beta, psi = (
+            packed[k][chunk] for k in ("inc", "phi", "lambda", "beta", "psi")
         )
-        for i, (l, m) in enumerate(lm):
-            resp_f, resp_tf, resp_amp = (
-                packed[k][i, chunk] for k in ("resp_freq", "resp_tf", "resp_amp")
+        b = len(inc)
+
+        # Response on the thinned grids of all modes at once: rows are (mode, sample).
+        def rows(key):
+            return packed[key][:, chunk].flatten(0, 1)
+
+        factors = [plus_cross_factors(l, m, inc, phi) for l, m in lm]
+        y_plus = torch.cat([p for p, _ in factors])
+        y_cross = torch.cat([c for _, c in factors])
+        resp_f, resp_tf, resp_amp, resp_n = (
+            rows(k) for k in ("resp_freq", "resp_tf", "resp_amp", "resp_n")
+        )
+        t0_s = packed["t0_s"][chunk].repeat(M)[:, None]
+        t = t0_s.expand_as(resp_tf) if self.frozen else resp_tf + t0_s
+        delay, transfers = tdi_transfer_functions(
+            resp_f, t, y_plus, y_cross, lambd.repeat(M), beta.repeat(M), psi.repeat(M),
+            arm_length=self.arm_length, rescaled=self.rescaled, channels=self.channels,
+        )
+        # Smooth response quantities on the thinned grid ...
+        y = [delay]
+        for channel in self.channels:
+            camp = resp_amp * transfers[channel]
+            y += [camp.real, camp.imag]
+        resp_table = spline_tables(resp_f, torch.stack(y, 1), resp_n)
+        # ... and the mode's phase on its full grid.
+        freq, n = rows("freq"), rows("n")
+        phase_table = spline_tables(freq, rows("phase")[:, None], n)
+        del y, transfers, delay, t, resp_tf, resp_amp
+
+        def mode(x, i):
+            return x[i * b : (i + 1) * b]
+
+        total_re = torch.zeros(
+            (len(self.channels), b, len(f)), dtype=torch.float64, device=f.device
+        )
+        total_im = torch.zeros_like(total_re)
+        for i in range(M):
+            resp_seg, resp_dx, inside = spline_segments(
+                mode(resp_f, i), mode(resp_n, i), f
             )
-            t = t0_s.expand_as(resp_tf) if self.frozen else resp_tf + t0_s
-            delay, transfers = lisa_tdi_response(
-                resp_f, t, l, m, *angles,
-                arm_length=self.arm_length, rescaled=self.rescaled, channels=self.channels,
+            phase_seg, phase_dx, _ = spline_segments(mode(freq, i), mode(n, i), f)
+            self._add_mode(
+                total_re, total_im,
+                mode(resp_table, i), resp_seg, resp_dx,
+                mode(phase_table, i), phase_seg, phase_dx,
+                inside & f_ok,
             )
-            # Smooth response quantities on the thinned grid ...
-            y = [delay]
-            for channel in self.channels:
-                camp = resp_amp * transfers[channel]
-                y += [camp.real, camp.imag]
-            smooth, inside = spline_interpolate(
-                resp_f, torch.stack(y, 1), packed["resp_n"][i, chunk], f
-            )
-            # ... and the mode's phase on its full grid.
-            phase, _ = spline_interpolate(
-                packed["freq"][i, chunk],
-                packed["phase"][i, chunk][:, None],
-                packed["n"][i, chunk],
-                f,
-            )
-            phasor = _cexp(phase[:, 0] + smooth[:, 0]) * (inside & (f >= self.f_min))
-            for j in range(len(self.channels)):
-                total[j] += torch.complex(smooth[:, 1 + 2 * j], smooth[:, 2 + 2 * j]) * phasor
+        total = torch.complex(total_re, total_im)
         if "time_shift" in packed:
             total *= _cexp(2 * np.pi * f * packed["time_shift"][chunk, None])
         return total

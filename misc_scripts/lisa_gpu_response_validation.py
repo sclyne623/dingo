@@ -103,14 +103,17 @@ def _both_paths(task):
     return packed["lisa_modes"], cpu["waveform"], same, (t1 - t0) / len(indices)
 
 
-def accuracy(wfd, data_settings, asd_path, device, n_samples, n_proc, chunk=32, seed=20261217):
+def accuracy(
+    wfd, data_settings, asd_path, device, n_samples, n_proc, gpu_setting, chunk=32,
+    seed=20261217,
+):
     from dingo.gw.transforms import ProjectOntoSpaceDetectors
 
     settings = copy.deepcopy(data_settings)
     configure(wfd, settings, asd_path, False)
     extrinsic, project, noise_asd, whiten = wfd.transform.transforms[:4]
     assert isinstance(project, ProjectOntoSpaceDetectors)
-    configure(wfd, settings, asd_path, True)
+    configure(wfd, settings, asd_path, gpu_setting)
     pack, project_gpu = wfd.transform.transforms[1], wfd.device_transform.transforms[0]
     # Raw batched modes from __getitems__.
     wfd.transform = wfd.device_transform = None
@@ -315,6 +318,7 @@ def main():
     parser.add_argument("--workers-cpu-path", default="46", help="'' to skip")
     parser.add_argument("--workers-gpu-path", default="46,32,24", help="'' to skip")
     parser.add_argument("--chunk-size", type=int, default=256)
+    parser.add_argument("--compile", action="store_true", help="lisa_gpu_response compile")
     parser.add_argument("--n-batches", type=int, default=100)
     parser.add_argument("--n-parts", type=int, default=20)
     parser.add_argument("--skip-timing", action="store_true")
@@ -340,12 +344,14 @@ def main():
         "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
         "torch": torch.__version__,
         "chunk_size": args.chunk_size,
+        "compile": args.compile,
     }
 
     def save():
         with open(os.path.join(args.outdir, "results.json"), "w") as f:
             json.dump(out, f, indent=2)
 
+    gpu_setting = {"chunk_size": args.chunk_size, "compile": args.compile}
     with threadpool_limits(limits=1, user_api="blas"):
         log("Accuracy")
         out["accuracy"], arrays = accuracy(
@@ -355,6 +361,7 @@ def main():
             pm.device,
             args.n_samples,
             args.n_proc,
+            gpu_setting,
         )
         np.savez(os.path.join(args.outdir, "mismatches.npz"), **arrays)
         save()
@@ -368,7 +375,7 @@ def main():
         clipping = local_settings.get("gradient_clipping", stage.get("gradient_clipping"))
         runs = [(False, int(n)) for n in args.workers_cpu_path.split(",") if n]
         runs += [
-            ({"chunk_size": args.chunk_size}, int(n))
+            (gpu_setting, int(n))
             for n in args.workers_gpu_path.split(",")
             if n
         ]
