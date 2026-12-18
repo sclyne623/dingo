@@ -68,10 +68,10 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
         "--variants",
-        default="ref:256,eager:256,eager:512,eager:1024,eager:2048,compile:512,compile:2048",
+        default="ref:256,eager:1024,eager:2048,compile:512,compile:1024,compile:2048",
         help="kind:chunk_size, kind in ref, eager, compile",
     )
-    parser.add_argument("--profile", default="ref:256,eager:1024,compile:2048")
+    parser.add_argument("--profile", default="eager:2048,compile:2048")
     args = parser.parse_args()
 
     from dingo.gw.training.train_pipeline import initialize_stage, prepare_training_resume

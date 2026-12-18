@@ -216,12 +216,9 @@ def tdi_transfer_functions(
 
 def _shift(x, s):
     """x[..., i - s], with zeros where i - s is out of range."""
-    out = torch.zeros_like(x)
     if s > 0:
-        out[..., s:] = x[..., :-s]
-    else:
-        out[..., :s] = x[..., -s:]
-    return out
+        return torch.nn.functional.pad(x[..., :-s], (s, 0))
+    return torch.nn.functional.pad(x[..., -s:], (0, -s))
 
 
 # Parallel cyclic reduction steps. Each one squares the (already < 1) ratio of off-diagonal
@@ -552,8 +549,9 @@ class ProjectLISAModes(object):
         Precision of the output strain. Everything before is float64. complex64 is enough
         for training, where the network input is float32.
     compile : bool
-        Fuse the spline evaluation and mode sum with torch.compile (needs a working
-        Triton on CUDA, or a C++ compiler on the CPU). Compiles on the first batch.
+        Fuse the spline set-up (spline_tables), the spline evaluation and the mode sum with
+        torch.compile (needs a working Triton on CUDA, or a C++ compiler on the CPU).
+        Compiles on the first batches.
     """
 
     def __init__(self, projector, chunk_size=256, dtype=torch.complex64, compile=False):
@@ -570,12 +568,12 @@ class ProjectLISAModes(object):
         self.f_min = float(projector.domain.f_min)
         self.frequencies = np.asarray(projector.domain.sample_frequencies, dtype=np.float64)
         self._frequency_cache = {}
-        self._add_mode = None
+        self._add_mode = self._spline_tables = None
 
     def __getstate__(self):
         # A compiled function cannot be pickled (DataLoader workers on spawn).
         state = self.__dict__.copy()
-        state["_add_mode"] = None
+        state["_add_mode"] = state["_spline_tables"] = None
         state["_frequency_cache"] = {}
         return state
 
@@ -588,9 +586,11 @@ class ProjectLISAModes(object):
     @torch.no_grad()
     def __call__(self, input_sample):
         if self._add_mode is None:
-            self._add_mode = (
-                torch.compile(_add_mode, dynamic=True) if self.compile else _add_mode
-            )
+            if self.compile:
+                self._add_mode = torch.compile(_add_mode, dynamic=True)
+                self._spline_tables = torch.compile(spline_tables, dynamic=True)
+            else:
+                self._add_mode, self._spline_tables = _add_mode, spline_tables
         sample = input_sample.copy()
         packed = sample.pop("lisa_modes")
         batch_size = len(packed["t0_s"])
@@ -635,10 +635,10 @@ class ProjectLISAModes(object):
         for channel in self.channels:
             camp = resp_amp * transfers[channel]
             y += [camp.real, camp.imag]
-        resp_table = spline_tables(resp_f, torch.stack(y, 1), resp_n)
+        resp_table = self._spline_tables(resp_f, torch.stack(y, 1), resp_n)
         # ... and the mode's phase on its full grid.
         freq, n = rows("freq"), rows("n")
-        phase_table = spline_tables(freq, rows("phase")[:, None], n)
+        phase_table = self._spline_tables(freq, rows("phase")[:, None], n)
         del y, transfers, delay, t, resp_tf, resp_amp
 
         def mode(x, i):
